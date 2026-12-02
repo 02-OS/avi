@@ -12,6 +12,7 @@ import {
 } from '../lib/projectService'
 import { loadProjectAssetsIntoStore, migrateProjectAssets, resolveTracksWithAssets } from '../lib/assetService'
 import { normalizeTimeline, repairTracks } from '../lib/clipValidation'
+import { sanitizeCompositionForExternal } from '../lib/compositionSanitize'
 import { LOCAL_PROJECT_ID, readLocalProject, writeLocalProject } from '../lib/localProject'
 import { toast } from '../lib/toastStore'
 
@@ -157,7 +158,7 @@ export function useProjectManager() {
       fps: number
     }, migrateLocalAssets: boolean) => {
       const project = await createProject({
-        composition_tree: editorState.compositionTree,
+        composition_tree: sanitizeCompositionForExternal(editorState.compositionTree),
         total_frames: editorState.totalFrames,
         fps: editorState.fps,
       })
@@ -166,6 +167,12 @@ export function useProjectManager() {
 
       if (migrateLocalAssets) {
         await migrateProjectAssets(LOCAL_PROJECT_ID, project.id)
+      } else {
+        hydrateProject({
+          tracks: [],
+          totalFrames: project.total_frames,
+          fps: project.fps,
+        })
       }
 
       updateProjectId(project.id)
@@ -192,11 +199,10 @@ export function useProjectManager() {
       const savedProjectId = localStorage.getItem('currentProjectId')
 
       if (!savedProjectId) {
-        const freshState = useEditorStore.getState()
         await createFreshProject({
-          compositionTree: freshState.compositionTree,
-          totalFrames: freshState.totalFrames,
-          fps: freshState.fps,
+          compositionTree: [],
+          totalFrames: 150,
+          fps: 30,
         }, false)
         return
       }
@@ -206,11 +212,10 @@ export function useProjectManager() {
 
       if (!project) {
         localStorage.removeItem('currentProjectId')
-        const freshState = useEditorStore.getState()
         await createFreshProject({
-          compositionTree: freshState.compositionTree,
-          totalFrames: freshState.totalFrames,
-          fps: freshState.fps,
+          compositionTree: [],
+          totalFrames: 150,
+          fps: 30,
         }, false)
         return
       }
@@ -232,7 +237,7 @@ export function useProjectManager() {
         isInitializingRef.current = false
       }
     }
-  }, [hydrateLoadedProject, setHasUnsavedChangesSync, updateProjectId, user])
+  }, [hydrateLoadedProject, hydrateProject, setHasUnsavedChangesSync, updateProjectId, user])
 
   useEffect(() => {
     if (authLoading) return
@@ -282,7 +287,7 @@ export function useProjectManager() {
       try {
         await updateProjectComposition(
           activeProjectId,
-          state.compositionTree,
+          sanitizeCompositionForExternal(state.compositionTree),
           state.totalFrames,
           state.fps
         )
@@ -390,10 +395,12 @@ export function useProjectManager() {
     if (projectIdRef.current === targetProjectId) {
       localStorage.removeItem('currentProjectId')
       autoSaveRef.current.cancel()
+      setHasUnsavedChangesSync(false)
+      hydrateProject({ tracks: [], totalFrames: 150, fps: 30 })
       await initializeProject({ value: false })
     }
     toast.success('Project deleted')
-  }, [initializeProject])
+  }, [hydrateProject, initializeProject, setHasUnsavedChangesSync])
 
   useEffect(() => {
     const handleReconnect = () => {

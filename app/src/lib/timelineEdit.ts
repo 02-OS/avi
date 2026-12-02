@@ -81,6 +81,17 @@ export function resolveTrimmedClip(
     endFrame = Math.max(startFrame, newEnd)
   }
 
+  if (clip.mediaType === 'image') {
+    return {
+      ...clip,
+      startFrame,
+      endFrame,
+      mediaStart: 0,
+      mediaEnd: Math.max(0, endFrame - startFrame),
+      mediaDurationFrames: undefined,
+    }
+  }
+
   if (
     clip.mediaType &&
     clip.mediaType !== 'text' &&

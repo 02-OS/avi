@@ -5,6 +5,30 @@ import { z } from 'zod'
 
 const router = Router()
 
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function isValidUuid(id: unknown): id is string {
+  return typeof id === 'string' && UUID_PATTERN.test(id)
+}
+
+function sanitizeCompositionTree(tree: unknown[]): unknown[] {
+  return tree.map((track) => {
+    if (!track || typeof track !== 'object') return track
+    const record = track as Record<string, unknown>
+    if (!Array.isArray(record.clips)) return track
+    return {
+      ...record,
+      clips: record.clips.map((clip) => {
+        if (!clip || typeof clip !== 'object') return clip
+        const clean = { ...(clip as Record<string, unknown>) }
+        delete clean.assetUrl
+        delete clean.previewUrl
+        return clean
+      }),
+    }
+  })
+}
+
 const CreateProjectSchema = z.object({
   name: z.string().trim().min(1).max(200).optional(),
   description: z.string().max(1000).nullable().optional(),
@@ -98,7 +122,7 @@ router.post('/', async (req: JWTRequest, res: Response): Promise<void> => {
       description: parsed.data.description ?? null,
       fps: parsed.data.fps ?? 30,
       total_frames: parsed.data.total_frames ?? 150,
-      composition_tree: parsed.data.composition_tree ?? [],
+      composition_tree: sanitizeCompositionTree(parsed.data.composition_tree ?? []),
     })
     .select()
     .single()
@@ -112,6 +136,11 @@ router.post('/', async (req: JWTRequest, res: Response): Promise<void> => {
 })
 
 router.get('/:id', async (req: JWTRequest, res: Response): Promise<void> => {
+  if (!isValidUuid(req.params.id)) {
+    res.status(400).json({ success: false, error: 'Invalid project ID format' })
+    return
+  }
+
   const client = userSupabaseClient(req)
   if (!client) {
     res.status(503).json({
@@ -140,6 +169,11 @@ router.get('/:id', async (req: JWTRequest, res: Response): Promise<void> => {
 })
 
 router.patch('/:id', async (req: JWTRequest, res: Response): Promise<void> => {
+  if (!isValidUuid(req.params.id)) {
+    res.status(400).json({ success: false, error: 'Invalid project ID format' })
+    return
+  }
+
   const parsed = UpdateProjectSchema.safeParse(req.body)
   if (!parsed.success) {
     res.status(400).json({
@@ -159,9 +193,14 @@ router.patch('/:id', async (req: JWTRequest, res: Response): Promise<void> => {
     return
   }
 
+  const updatePayload =
+    parsed.data.composition_tree !== undefined
+      ? { ...parsed.data, composition_tree: sanitizeCompositionTree(parsed.data.composition_tree) }
+      : parsed.data
+
   const { data, error } = await client
     .from('projects')
-    .update(parsed.data)
+    .update(updatePayload)
     .eq('id', req.params.id)
     .select()
     .single()
@@ -179,6 +218,11 @@ router.patch('/:id', async (req: JWTRequest, res: Response): Promise<void> => {
 })
 
 router.delete('/:id', async (req: JWTRequest, res: Response): Promise<void> => {
+  if (!isValidUuid(req.params.id)) {
+    res.status(400).json({ success: false, error: 'Invalid project ID format' })
+    return
+  }
+
   const client = userSupabaseClient(req)
   if (!client) {
     res.status(503).json({
@@ -188,10 +232,19 @@ router.delete('/:id', async (req: JWTRequest, res: Response): Promise<void> => {
     return
   }
 
-  const { error } = await client.from('projects').delete().eq('id', req.params.id)
+  const { data, error } = await client
+    .from('projects')
+    .delete()
+    .eq('id', req.params.id)
+    .select('id')
 
   if (error) {
     res.status(500).json({ success: false, error: error.message })
+    return
+  }
+
+  if (!data || data.length === 0) {
+    res.status(404).json({ success: false, error: 'Project not found' })
     return
   }
 

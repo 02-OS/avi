@@ -2,6 +2,7 @@ import { supabase } from './supabaseClient'
 import type { Track } from '../store/useEditorStore'
 import { deleteProjectAssets } from './assetService'
 import { createAutoSave } from './autoSave'
+import { sanitizeCompositionForExternal } from './compositionSanitize'
 
 export { createAutoSave }
 
@@ -74,7 +75,7 @@ export async function createProject(data: CreateProjectData): Promise<Project> {
       description: data.description || null,
       fps: data.fps || 30,
       total_frames: data.total_frames || 150,
-      composition_tree: data.composition_tree || [],
+      composition_tree: sanitizeCompositionForExternal(data.composition_tree || []),
     })
     .select()
     .single()
@@ -134,7 +135,7 @@ export async function updateProjectComposition(
   const updates: Partial<Pick<Project, 'composition_tree' | 'total_frames' | 'fps'>> & {
     composition_tree: Track[]
   } = {
-    composition_tree: compositionTree,
+    composition_tree: sanitizeCompositionForExternal(compositionTree),
   }
 
   if (totalFrames !== undefined) updates.total_frames = totalFrames

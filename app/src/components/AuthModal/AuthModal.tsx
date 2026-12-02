@@ -1,10 +1,10 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useAuth } from '../../lib/authContext'
 import { useModalFocusTrap } from '../../hooks/useModalFocusTrap'
 import { ButtonSpinner } from '../Spinner/Spinner'
 
 export function AuthModal({ onClose }: { onClose?: () => void }) {
-  const { signIn, signUp, signInWithGitHub } = useAuth()
+  const { user, signIn, signUp, signInWithGitHub } = useAuth()
   const [isSignUp, setIsSignUp] = useState(false)
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -16,6 +16,59 @@ export function AuthModal({ onClose }: { onClose?: () => void }) {
   const modalRef = useRef<HTMLDivElement>(null)
 
   useModalFocusTrap(true, modalRef, onClose)
+
+  useEffect(() => {
+    if (!githubLoading) return
+    if (user) {
+      setGithubLoading(false)
+      return
+    }
+
+    let focusResetTimer: ReturnType<typeof setTimeout> | null = null
+
+    const clearFocusTimer = () => {
+      if (focusResetTimer !== null) {
+        clearTimeout(focusResetTimer)
+        focusResetTimer = null
+      }
+    }
+
+    const handleOAuthError = (event: Event) => {
+      clearFocusTimer()
+      const detail = (event as CustomEvent<string>).detail
+      setError(detail || 'GitHub sign-in was cancelled or failed')
+      setGithubLoading(false)
+    }
+
+    const handleOAuthComplete = () => {
+      clearFocusTimer()
+      setGithubLoading(false)
+    }
+
+    const handleWindowFocus = () => {
+      clearFocusTimer()
+      focusResetTimer = setTimeout(() => {
+        setGithubLoading(false)
+      }, 1500)
+    }
+
+    const safetyTimeout = setTimeout(() => {
+      setGithubLoading(false)
+      setError('GitHub sign-in timed out. Please try again.')
+    }, 60_000)
+
+    window.addEventListener('avi:oauth-error', handleOAuthError)
+    window.addEventListener('avi:oauth-complete', handleOAuthComplete)
+    window.addEventListener('focus', handleWindowFocus)
+
+    return () => {
+      clearFocusTimer()
+      clearTimeout(safetyTimeout)
+      window.removeEventListener('avi:oauth-error', handleOAuthError)
+      window.removeEventListener('avi:oauth-complete', handleOAuthComplete)
+      window.removeEventListener('focus', handleWindowFocus)
+    }
+  }, [githubLoading, user])
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()

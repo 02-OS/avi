@@ -11,6 +11,7 @@ import {
   localFileSize,
 } from './desktop'
 import { LOCAL_PROJECT_ID } from './localProject'
+import { detectMediaMetadata } from './mediaMetadata'
 import { deleteMediaBlob, loadMediaBlob, restoreMediaBlob, saveMediaBlob } from './mediaStorage'
 import { supabase } from './supabaseClient'
 import {
@@ -20,6 +21,8 @@ import {
   saveCachedWaveformPeaks,
   useWaveformStore,
 } from './waveformStore'
+
+export { detectMediaMetadata }
 
 export interface Asset {
   id: string
@@ -218,72 +221,11 @@ const detectFileType = (file: File): Asset['file_type'] => {
   return detected
 }
 
-const detectMediaMetadata = (file: File, fileType: Asset['file_type']) =>
-  new Promise<{ durationSeconds: number | null; width: number | null; height: number | null }>((resolve) => {
-    const TIMEOUT_MS = 15_000
-    let settled = false
-
-    const cleanup = () => {
-      clearTimeout(timeoutId)
-      URL.revokeObjectURL(objectUrl)
-    }
-
-    const finish = (value: { durationSeconds: number | null; width: number | null; height: number | null }) => {
-      if (settled) return
-      settled = true
-      cleanup()
-      resolve(value)
-    }
-
-    const timeoutId = setTimeout(() => {
-      finish({ durationSeconds: null, width: null, height: null })
-    }, TIMEOUT_MS)
-
-    if (fileType === 'image') {
-      const image = new Image()
-      const objectUrl = URL.createObjectURL(file)
-
-      image.onload = () => {
-        finish({
-          durationSeconds: null,
-          width: image.naturalWidth || null,
-          height: image.naturalHeight || null,
-        })
-      }
-
-      image.onerror = () => {
-        finish({ durationSeconds: null, width: null, height: null })
-      }
-
-      image.src = objectUrl
-      return
-    }
-
-    const media = document.createElement(fileType === 'audio' ? 'audio' : 'video')
-    const objectUrl = URL.createObjectURL(file)
-
-    media.preload = 'metadata'
-    media.onloadedmetadata = () => {
-      const durationSeconds = Number.isFinite(media.duration) ? media.duration : null
-      finish({
-        durationSeconds,
-        width:
-          fileType === 'video' && Number.isFinite((media as HTMLVideoElement).videoWidth)
-            ? (media as HTMLVideoElement).videoWidth
-            : null,
-        height:
-          fileType === 'video' && Number.isFinite((media as HTMLVideoElement).videoHeight)
-            ? (media as HTMLVideoElement).videoHeight
-            : null,
-      })
-    }
-
-    media.onerror = () => {
-      finish({ durationSeconds: null, width: null, height: null })
-    }
-
-    media.src = objectUrl
-  })
+const isLocalOnlyStorageUrl = (storageUrl: string | null | undefined): boolean =>
+  !storageUrl ||
+  storageUrl.startsWith('indexeddb://') ||
+  storageUrl.startsWith('file://') ||
+  storageUrl.startsWith('local://')
 
 const getAssetRecord = async (assetId: string): Promise<StoredAssetRecord | null> => {
   const database = await getDatabase()
@@ -333,7 +275,7 @@ async function syncAssetToCloud(record: StoredAssetRecord, file?: File): Promise
   if (!userId) return
 
   try {
-    let storageUrl = record.storage_path || (record.local_path ? `file://${record.local_path}` : `indexeddb://${record.id}`)
+    let storageUrl = record.storage_path || (record.local_path ? `local://${record.id}` : `indexeddb://${record.id}`)
     let uploadedStoragePath: string | null = record.storage_path ?? null
 
     if (file && !record.local_path) {
@@ -383,7 +325,7 @@ async function deleteCloudAssetRecord(assetId: string, storagePath?: string | nu
   if (!userId) return
 
   try {
-    if (storagePath && !storagePath.startsWith('indexeddb://') && !storagePath.startsWith('file://')) {
+    if (storagePath && !isLocalOnlyStorageUrl(storagePath)) {
       await supabase.storage.from(STORAGE_BUCKET).remove([storagePath]).catch(() => undefined)
     }
     await supabase.from('assets').delete().eq('id', assetId)
@@ -405,7 +347,7 @@ const resolveAssetPlaybackUrl = async (record: StoredAssetRecord): Promise<strin
     return indexedPlaybackUrl
   }
 
-  if (record.storage_path && supabase && !record.storage_path.startsWith('indexeddb://') && !record.storage_path.startsWith('file://')) {
+  if (record.storage_path && supabase && !isLocalOnlyStorageUrl(record.storage_path)) {
     try {
       const { data } = await supabase.storage
         .from(STORAGE_BUCKET)
@@ -534,12 +476,7 @@ export async function getProjectAssets(projectId: string): Promise<Asset[]> {
       .filter((row) => !localIds.has(row.id))
       .map(async (row): Promise<Asset> => {
         let playbackUrl = ''
-        if (
-          supabase &&
-          row.storage_url &&
-          !row.storage_url.startsWith('indexeddb://') &&
-          !row.storage_url.startsWith('file://')
-        ) {
+        if (supabase && row.storage_url && !isLocalOnlyStorageUrl(row.storage_url)) {
           try {
             const { data } = await supabase.storage
               .from(STORAGE_BUCKET)
@@ -702,6 +639,47 @@ export async function resolveTracksWithAssets(tracks: Track[], fps: number): Pro
       .filter((entry) => Boolean(entry.previewUrl))
       .map((entry) => [entry.assetId, entry.previewUrl as string])
   )
+  const cloudDurationMap = new Map<string, number>()
+
+  // 2nd-device fallback: resolve cloud-uploaded assets not present in local IndexedDB.
+  const unresolvedAssetIds = assetIds.filter((id) => !playbackUrlMap.has(id))
+  if (unresolvedAssetIds.length > 0 && supabase) {
+    const client = supabase
+    const userId = await getSignedCloudUserId()
+    if (userId) {
+      try {
+        const { data, error } = await client
+          .from('assets')
+          .select('id, duration_seconds, storage_url')
+          .in('id', unresolvedAssetIds)
+
+        if (!error && Array.isArray(data)) {
+          await Promise.all(
+            (data as Array<Pick<CloudAssetRow, 'id' | 'duration_seconds' | 'storage_url'>>).map(
+              async (row) => {
+                if (row.duration_seconds != null) {
+                  cloudDurationMap.set(row.id, row.duration_seconds)
+                }
+                if (isLocalOnlyStorageUrl(row.storage_url)) return
+                try {
+                  const { data: signed } = await client.storage
+                    .from(STORAGE_BUCKET)
+                    .createSignedUrl(row.storage_url, 3600)
+                  if (signed?.signedUrl) {
+                    playbackUrlMap.set(row.id, signed.signedUrl)
+                  }
+                } catch {
+                  // Leave missing if storage URL signing fails
+                }
+              }
+            )
+          )
+        }
+      } catch {
+        // Leave unresolved assets marked missing when cloud lookup fails
+      }
+    }
+  }
 
   return tracks.map((track) => ({
     ...track,
@@ -709,7 +687,7 @@ export async function resolveTracksWithAssets(tracks: Track[], fps: number): Pro
       if (!clip.assetId) return { ...clip }
 
       const record = recordMap.get(clip.assetId)
-      const playbackUrl = record ? playbackUrlMap.get(clip.assetId) : undefined
+      const playbackUrl = playbackUrlMap.get(clip.assetId)
       if (!playbackUrl) {
         return {
           ...clip,
@@ -718,9 +696,12 @@ export async function resolveTracksWithAssets(tracks: Track[], fps: number): Pro
         }
       }
 
+      const durationSeconds = record?.duration_seconds ?? cloudDurationMap.get(clip.assetId)
       const mediaDurationFrames =
-        clip.mediaDurationFrames ??
-        (record?.duration_seconds != null ? Math.max(1, Math.round(record.duration_seconds * fps)) : undefined)
+        clip.mediaType === 'image'
+          ? undefined
+          : clip.mediaDurationFrames ??
+            (durationSeconds != null ? Math.max(1, Math.round(durationSeconds * fps)) : undefined)
 
       return {
         ...clip,

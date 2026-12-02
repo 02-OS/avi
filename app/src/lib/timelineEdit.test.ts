@@ -62,3 +62,34 @@ test('resolveTrimmedClip clamps right-edge drag without moving startFrame backwa
   assert.equal(extendedRight.endFrame, 69)
   assert.equal(extendedRight.mediaEnd, 59)
 })
+
+test('resolveTrimmedClip allows extending and trimming still image clips freely', () => {
+  const imageClip: Clip = {
+    id: 'img-1',
+    trackId: 'track-1',
+    startFrame: 10,
+    endFrame: 99,
+    label: 'Title Card.png',
+    color: '#059669',
+    mediaType: 'image',
+    mediaStart: 0,
+    mediaEnd: 89,
+    mediaDurationFrames: 90,
+  }
+
+  // Extending past the initial 90-frame duration must not be clamped.
+  const extended = resolveTrimmedClip(imageClip, 10, 249, 'right')
+  assert.equal(extended.startFrame, 10)
+  assert.equal(extended.endFrame, 249)
+  assert.equal(extended.mediaStart, 0)
+  assert.equal(extended.mediaEnd, 239)
+  assert.equal(extended.mediaDurationFrames, undefined)
+
+  // Trimming the left edge earlier than original startFrame must also work.
+  const extendedLeft = resolveTrimmedClip(imageClip, 0, 99, 'left')
+  assert.equal(extendedLeft.startFrame, 0)
+  assert.equal(extendedLeft.endFrame, 99)
+  assert.equal(extendedLeft.mediaStart, 0)
+  assert.equal(extendedLeft.mediaEnd, 99)
+  assert.equal(extendedLeft.mediaDurationFrames, undefined)
+})

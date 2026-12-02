@@ -109,7 +109,7 @@ impl MediaServer {
     }
 }
 
-fn generate_session_token() -> String {
+pub(crate) fn generate_session_token() -> String {
     let mut bytes = [0u8; 16];
     #[cfg(unix)]
     let filled = File::open("/dev/urandom")
@@ -136,7 +136,7 @@ fn generate_session_token() -> String {
     hex
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -542,6 +542,7 @@ fn content_type(path: &Path) -> &'static str {
         "aac" => "audio/aac",
         "m4a" => "audio/mp4",
         "flac" => "audio/flac",
+        "ogg" => "audio/ogg",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",

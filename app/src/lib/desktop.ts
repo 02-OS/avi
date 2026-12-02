@@ -11,6 +11,7 @@ const MEDIA_EXTENSIONS = [
   'aac',
   'm4a',
   'flac',
+  'ogg',
   'png',
   'jpg',
   'jpeg',
@@ -19,20 +20,7 @@ const MEDIA_EXTENSIONS = [
 ]
 
 export async function pickMediaPaths(videosOnly: boolean): Promise<string[]> {
-  const { open } = await import('@tauri-apps/plugin-dialog')
-  const selected = await open({
-    multiple: true,
-    title: videosOnly ? 'Open video' : 'Import media',
-    filters: [
-      {
-        name: videosOnly ? 'Video' : 'Media',
-        extensions: videosOnly ? VIDEO_EXTENSIONS : MEDIA_EXTENSIONS,
-      },
-    ],
-  })
-
-  if (!selected) return []
-  return Array.isArray(selected) ? selected : [selected]
+  return invoke<string[]>('pick_media_paths', { videosOnly })
 }
 
 export async function allowMediaPath(path: string): Promise<void> {

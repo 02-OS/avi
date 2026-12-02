@@ -8,6 +8,7 @@ build/
 .DS_Store
 # WASM build output (regenerate with ./wasm/build.sh)
 app/src/wasm-pkg/
+wasm/target/
 
 # Tauri
 src-tauri/target/

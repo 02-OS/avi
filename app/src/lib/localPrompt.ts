@@ -86,7 +86,11 @@ export function applyLocalPrompt(input: LocalPromptInput): LocalPromptResult {
         const nextEnd = Math.min(next.endFrame + delta, Math.max(next.endFrame, mediaCap))
         if (nextEnd > next.endFrame) {
           next.endFrame = nextEnd
-          if (next.mediaEnd != null && next.mediaStart != null) {
+          if (next.mediaType === 'image') {
+            next.mediaStart = 0
+            next.mediaEnd = Math.max(0, next.endFrame - next.startFrame)
+            next.mediaDurationFrames = undefined
+          } else if (next.mediaEnd != null && next.mediaStart != null) {
             next.mediaEnd = next.mediaStart + (next.endFrame - next.startFrame)
             if (next.mediaDurationFrames != null) {
               next.mediaEnd = Math.min(next.mediaEnd, next.mediaDurationFrames - 1)
@@ -99,7 +103,11 @@ export function applyLocalPrompt(input: LocalPromptInput): LocalPromptResult {
       if (hasWord(prompt, 'shorter') || hasWord(prompt, 'trim') || hasWord(prompt, 'shorten')) {
         const delta = extractFrameCount(prompt) ?? 15
         next.endFrame = Math.max(next.startFrame, next.endFrame - delta)
-        if (next.mediaEnd != null && next.mediaStart != null) {
+        if (next.mediaType === 'image') {
+          next.mediaStart = 0
+          next.mediaEnd = Math.max(0, next.endFrame - next.startFrame)
+          next.mediaDurationFrames = undefined
+        } else if (next.mediaEnd != null && next.mediaStart != null) {
           next.mediaEnd = Math.min(next.mediaStart + (next.endFrame - next.startFrame), next.mediaEnd)
         }
         changes.push(`Trimmed "${next.label}" by ${clip.endFrame - next.endFrame} frames`)
@@ -158,20 +166,42 @@ export function applyLocalPrompt(input: LocalPromptInput): LocalPromptResult {
         }
 
         const splitFrame = Math.floor((clip.startFrame + clip.endFrame) / 2) + 1
-        const mediaMid = clip.mediaStart != null ? clip.mediaStart + (splitFrame - clip.startFrame) : undefined
-        clips.push({
-          ...clip,
-          endFrame: splitFrame - 1,
-          mediaEnd: mediaMid != null ? mediaMid - 1 : clip.mediaEnd,
-          label: `${clip.label} (L)`,
-        })
-        clips.push({
-          ...clip,
-          id: createId('clip-split'),
-          startFrame: splitFrame,
-          mediaStart: mediaMid ?? clip.mediaStart,
-          label: `${clip.label} (R)`,
-        })
+        if (clip.mediaType === 'image') {
+          const leftDuration = Math.max(1, splitFrame - clip.startFrame)
+          const rightDuration = Math.max(1, clip.endFrame - splitFrame + 1)
+          clips.push({
+            ...clip,
+            endFrame: splitFrame - 1,
+            mediaStart: 0,
+            mediaEnd: leftDuration - 1,
+            mediaDurationFrames: undefined,
+            label: `${clip.label} (L)`,
+          })
+          clips.push({
+            ...clip,
+            id: createId('clip-split'),
+            startFrame: splitFrame,
+            mediaStart: 0,
+            mediaEnd: rightDuration - 1,
+            mediaDurationFrames: undefined,
+            label: `${clip.label} (R)`,
+          })
+        } else {
+          const mediaMid = clip.mediaStart != null ? clip.mediaStart + (splitFrame - clip.startFrame) : undefined
+          clips.push({
+            ...clip,
+            endFrame: splitFrame - 1,
+            mediaEnd: mediaMid != null ? mediaMid - 1 : clip.mediaEnd,
+            label: `${clip.label} (L)`,
+          })
+          clips.push({
+            ...clip,
+            id: createId('clip-split'),
+            startFrame: splitFrame,
+            mediaStart: mediaMid ?? clip.mediaStart,
+            label: `${clip.label} (R)`,
+          })
+        }
         changes.push(`Split "${clip.label}" at frame ${splitFrame}`)
       }
       return { ...track, clips }

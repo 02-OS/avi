@@ -4,6 +4,7 @@ import { useAuth } from '../../lib/authContext'
 import { isDesktopApp } from '../../lib/desktop'
 import { toast } from '../../lib/toastStore'
 import { hasUsableVideoClips } from '../../lib/editorUtils'
+import { restoreLocalMediaUrls, sanitizeCompositionForExternal } from '../../lib/compositionSanitize'
 import { applyLocalPrompt } from '../../lib/localPrompt'
 import { useModalFocusTrap } from '../../hooks/useModalFocusTrap'
 
@@ -39,23 +40,6 @@ const PROMPT_ENDPOINT = API_BASE_URL
     : '/api/prompt'
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
-const restorePreviewUrls = (nextTracks: Track[], currentTracks: Track[]): Track[] => {
-  const previews = new Map<string, string>()
-  for (const track of currentTracks) {
-    for (const clip of track.clips) {
-      if (clip.assetId && clip.previewUrl) previews.set(clip.assetId, clip.previewUrl)
-    }
-  }
-
-  return nextTracks.map((track) => ({
-    ...track,
-    clips: track.clips.map((clip) => ({
-      ...clip,
-      previewUrl: clip.previewUrl ?? (clip.assetId ? previews.get(clip.assetId) : undefined),
-    })),
-  }))
-}
-
 const getContextClips = (tracks: Track[], range: { startFrame: number; endFrame: number } | null) => {
   if (!range) return tracks.flatMap((t) => t.clips)
   return tracks.flatMap((t) =>
@@ -145,7 +129,7 @@ export const PromptModal: React.FC = () => {
         success: true,
         explanation: `${local.explanation} ${note}`,
         modifiedComposition: {
-          tracks: restorePreviewUrls(local.tracks, compositionTree),
+          tracks: restoreLocalMediaUrls(local.tracks, compositionTree),
           totalFrames: local.totalFrames,
           fps: local.fps,
         },
@@ -163,7 +147,11 @@ export const PromptModal: React.FC = () => {
     const body: PromptRequest = {
       prompt: sanitizedPrompt,
       frameRange: currentSelection,
-      compositionContext: { tracks: compositionTree, totalFrames, fps },
+      compositionContext: {
+        tracks: sanitizeCompositionForExternal(compositionTree),
+        totalFrames,
+        fps,
+      },
     }
 
     abortControllerRef.current?.abort()
@@ -197,7 +185,7 @@ export const PromptModal: React.FC = () => {
         ...data,
         modifiedComposition: {
           ...data.modifiedComposition,
-          tracks: restorePreviewUrls(data.modifiedComposition.tracks, compositionTree),
+          tracks: restoreLocalMediaUrls(data.modifiedComposition.tracks, compositionTree),
         },
       })
       setStatus('done')
