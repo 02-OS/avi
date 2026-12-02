@@ -1151,6 +1151,22 @@ fn validate_external_url(raw: &str) -> Result<String, String> {
     if raw.is_empty() || raw.chars().any(char::is_control) {
         return Err("external URL contains invalid control characters".into());
     }
+    let lower = raw.to_ascii_lowercase();
+    let authority = if lower.starts_with("http://") {
+        &raw[7..]
+    } else if lower.starts_with("https://") {
+        &raw[8..]
+    } else {
+        return Err("only http/https URLs can be opened externally".into());
+    };
+    if authority.is_empty()
+        || authority.starts_with('/')
+        || authority.starts_with('\\')
+        || authority.starts_with('?')
+        || authority.starts_with('#')
+    {
+        return Err("external URL must include a host".into());
+    }
     let parsed = tauri::Url::parse(raw).map_err(|_| "invalid external URL".to_string())?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("only http/https URLs can be opened externally".into());
