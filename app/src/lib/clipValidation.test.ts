@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { Clip, Track } from '../store/useEditorStore'
-import { getSafeMediaTrimProps, normalizeTimeline, validateClip } from './clipValidation.ts'
+import { getSafeMediaTrimProps, normalizeTimeline, repairClip, validateClip } from './clipValidation.ts'
 
 test('getSafeMediaTrimProps uses Remotion 4 exclusive end source coordinates', () => {
   const clip: Clip = {
@@ -66,4 +66,47 @@ test('normalizeTimeline preserves intentional intro gaps', () => {
   assert.equal(result.offsetFrames, 0)
   assert.equal(result.tracks[0]?.clips[0]?.startFrame, 30)
   assert.equal(result.tracks[0]?.clips[0]?.endFrame, 89)
+})
+
+test('validateClip and repairClip keep extended and split still images valid', () => {
+  const extendedImage: Clip = {
+    id: 'img-1',
+    trackId: 'track-1',
+    startFrame: 0,
+    endFrame: 299,
+    label: 'Poster.png',
+    color: '#059669',
+    mediaType: 'image',
+    mediaStart: 0,
+    mediaEnd: 299,
+    mediaDurationFrames: 90,
+  }
+
+  assert.equal(validateClip(extendedImage), true)
+
+  const repaired = repairClip(extendedImage)
+  assert.ok(repaired)
+  assert.equal(repaired.startFrame, 0)
+  assert.equal(repaired.endFrame, 299)
+  assert.equal(repaired.mediaStart, 0)
+  assert.equal(repaired.mediaEnd, 299)
+  assert.equal(repaired.mediaDurationFrames, undefined)
+
+  // Both halves of a split still image stay valid.
+  const leftHalf: Clip = {
+    ...repaired,
+    endFrame: 149,
+    mediaStart: 0,
+    mediaEnd: 149,
+  }
+  const rightHalf: Clip = {
+    ...repaired,
+    id: 'img-1-b',
+    startFrame: 150,
+    endFrame: 299,
+    mediaStart: 0,
+    mediaEnd: 149,
+  }
+  assert.equal(validateClip(leftHalf), true)
+  assert.equal(validateClip(rightHalf), true)
 })

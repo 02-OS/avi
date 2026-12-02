@@ -22,7 +22,7 @@ The window title is `avi`. The bundle identifier is `me.csy20.avi`.
 
 Native open and save dialogs come from `tauri-plugin-dialog`. Selected media is not copied into IndexedDB. `allow_media_path` validates media extensions and registers the real file for the session. Playback does not use `convertFileSrc`: WebKitGTK reports media error 4 for `asset://` video URLs. The shell instead serves only those allowed files from `127.0.0.1` with HTTP range requests, a per-launch random session token, restricted CORS origins, and a bounded worker pool. Export paths are approved in Rust via `pick_export_path` without granting `fs:scope-home-recursive`.
 
-`security.csp` defines an explicit policy allowing `'self'`, `'wasm-unsafe-eval'`, local loopback media/API origins, `blob:` / `asset:` URLs, and optional Supabase HTTPS/WSS endpoints while disallowing objects and framing.
+`security.csp` defines an explicit policy allowing `'self'`, `'wasm-unsafe-eval'`, local loopback media/API origins, `blob:` / `asset:` URLs, and optional Supabase HTTPS/WSS endpoints while disallowing objects and framing. When configuring a custom non-localhost production `VITE_API_BASE_URL` for packaged desktop builds, add that origin to `connect-src` in `src-tauri/tauri.conf.json`.
 
 Playback proxies are optional. When `ffmpeg` is on `PATH`, `generate_proxy` uses a bounded worker semaphore to atomically write `proxies/{assetId}.mp4` via `.tmp.mp4` (`scale=-2:'min(720,ih)'`, libx264 veryfast, CRF 28, `-movflags +faststart`). The preview prefers that file. Export always uses the original and `delete_proxy` cleans up orphaned proxies when assets are removed.
 

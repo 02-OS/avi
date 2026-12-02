@@ -1,4 +1,5 @@
 import type { Track } from '../store/useEditorStore'
+import { sanitizeCompositionForExternal } from './compositionSanitize.ts'
 
 export const LOCAL_PROJECT_ID = 'local'
 const STORAGE_KEY = 'avi.localProject.v1'
@@ -32,5 +33,11 @@ export function readLocalProject(): LocalProjectSnapshot | null {
 }
 
 export function writeLocalProject(snapshot: LocalProjectSnapshot): void {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot))
+  localStorage.setItem(
+    STORAGE_KEY,
+    JSON.stringify({
+      ...snapshot,
+      tracks: sanitizeCompositionForExternal(snapshot.tracks),
+    })
+  )
 }

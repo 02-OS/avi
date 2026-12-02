@@ -16,12 +16,23 @@ export const getClipTrimOutFrames = (clip: Clip) =>
 export function validateClip(clip: Clip): boolean {
   const durationFrames = getClipDurationFrames(clip)
   const trimIn = getClipTrimInFrames(clip)
+  const renderedSourceFrames = clip.mediaStart != null && clip.mediaEnd != null
+    ? clip.mediaEnd - clip.mediaStart + 1
+    : durationFrames
+
+  if (clip.mediaType === 'image' || clip.mediaType === 'text') {
+    return (
+      durationFrames > 0 &&
+      clip.startFrame >= 0 &&
+      clip.endFrame >= clip.startFrame &&
+      trimIn >= 0 &&
+      renderedSourceFrames >= MIN_RENDERABLE_FRAMES
+    )
+  }
+
   const trimOut = getClipTrimOutFrames(clip)
   const sourceDurationFrames = clip.mediaDurationFrames != null
     ? Math.max(0, Math.floor(clip.mediaDurationFrames))
-    : durationFrames
-  const renderedSourceFrames = clip.mediaStart != null && clip.mediaEnd != null
-    ? clip.mediaEnd - clip.mediaStart + 1
     : durationFrames
 
   return (
@@ -38,6 +49,20 @@ export function validateClip(clip: Clip): boolean {
 export function repairClip(clip: Clip): Clip | null {
   const startFrame = Math.max(0, Math.floor(clip.startFrame))
   const endFrame = Math.max(startFrame, Math.floor(clip.endFrame))
+
+  if (clip.mediaType === 'image') {
+    const durationFrames = Math.max(1, endFrame - startFrame + 1)
+    const repairedImageClip: Clip = {
+      ...clip,
+      startFrame,
+      endFrame,
+      mediaDurationFrames: undefined,
+      mediaStart: 0,
+      mediaEnd: durationFrames - 1,
+    }
+    return validateClip(repairedImageClip) ? repairedImageClip : null
+  }
+
   const mediaDurationFrames = clip.mediaDurationFrames != null
     ? Math.max(1, Math.floor(clip.mediaDurationFrames))
     : undefined

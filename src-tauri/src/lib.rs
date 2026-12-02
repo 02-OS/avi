@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
@@ -14,15 +15,23 @@ use media_server::MediaServer;
 use tauri::{Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
 
+const VIDEO_MEDIA_EXTENSIONS: &[&str] = &["mp4", "mov", "webm", "mkv", "m4v"];
+
 const ALLOWED_MEDIA_EXTENSIONS: &[&str] = &[
-    "mp4", "mov", "webm", "mkv", "m4v", "mp3", "wav", "aac", "m4a", "flac", "png", "jpg", "jpeg",
-    "gif", "webp",
+    "mp4", "mov", "webm", "mkv", "m4v", "mp3", "wav", "aac", "m4a", "flac", "ogg", "png", "jpg",
+    "jpeg", "gif", "webp",
 ];
 
 const MAX_CONCURRENT_PROXIES: usize = 2;
 
 static FFMPEG_AVAILABLE: OnceLock<bool> = OnceLock::new();
 static FFPROBE_AVAILABLE: OnceLock<bool> = OnceLock::new();
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_temp_tag() -> String {
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{seq}", std::process::id())
+}
 
 #[derive(serde::Serialize)]
 struct MediaTools {
@@ -89,6 +98,84 @@ impl Drop for ProxyPermit {
 struct ProxyLimiter(Arc<ProxySemaphore>);
 
 struct ApprovedExportPaths(Mutex<HashSet<PathBuf>>);
+
+struct ApprovedMediaPaths {
+    paths: Mutex<HashSet<PathBuf>>,
+    store_path: Option<PathBuf>,
+}
+
+impl ApprovedMediaPaths {
+    fn load(store_path: Option<PathBuf>) -> Self {
+        let mut paths = HashSet::new();
+        if let Some(raw) = store_path
+            .as_ref()
+            .and_then(|file_path| std::fs::read_to_string(file_path).ok())
+        {
+            if let Ok(saved) = serde_json::from_str::<Vec<PathBuf>>(&raw) {
+                for path in saved {
+                    if let Ok(canonical) = canonicalize_media_file(&path) {
+                        paths.insert(canonical);
+                    }
+                }
+            }
+        }
+        Self {
+            paths: Mutex::new(paths),
+            store_path,
+        }
+    }
+
+    fn approve(&self, canonical: PathBuf) -> Result<(), String> {
+        let snapshot = {
+            let mut guard = self
+                .paths
+                .lock()
+                .map_err(|_| "media path lock poisoned".to_string())?;
+            if guard.insert(canonical) && self.store_path.is_some() {
+                Some(guard.iter().cloned().collect::<Vec<_>>())
+            } else {
+                None
+            }
+        };
+        if let (Some(store_path), Some(entries)) = (&self.store_path, snapshot) {
+            if let Some(parent) = store_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(json) = serde_json::to_string_pretty(&entries) {
+                let tmp = store_path.with_extension(format!("{}.tmp", unique_temp_tag()));
+                if std::fs::write(&tmp, json).is_ok() {
+                    let _ = std::fs::rename(&tmp, store_path);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn contains(&self, canonical: &Path) -> Result<bool, String> {
+        let guard = self
+            .paths
+            .lock()
+            .map_err(|_| "media path lock poisoned".to_string())?;
+        Ok(guard.contains(canonical))
+    }
+}
+
+fn require_approved_media_path(
+    approved: &ApprovedMediaPaths,
+    raw_path: &str,
+    app_cache_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let canonical = canonicalize_media_file(Path::new(raw_path))?;
+    if approved.contains(&canonical)? {
+        return Ok(canonical);
+    }
+    if let Some(proxy_dir) = app_cache_dir.and_then(|dir| dir.join("proxies").canonicalize().ok()) {
+        if canonical.starts_with(&proxy_dir) {
+            return Ok(canonical);
+        }
+    }
+    Err("media path must be selected via the file picker or drag-and-drop".into())
+}
 
 struct TempFilesGuard(Vec<PathBuf>);
 
@@ -193,8 +280,62 @@ fn media_tools() -> MediaTools {
 }
 
 #[tauri::command]
-fn local_file_info(path: String) -> Result<LocalFileInfo, String> {
-    let candidate = canonicalize_media_file(Path::new(&path))?;
+async fn pick_media_paths(
+    app: tauri::AppHandle,
+    approved: tauri::State<'_, ApprovedMediaPaths>,
+    videos_only: bool,
+) -> Result<Vec<String>, String> {
+    let app_handle = app.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        let title = if videos_only {
+            "Open video"
+        } else {
+            "Import media"
+        };
+        let filter_name = if videos_only { "Video" } else { "Media" };
+        let extensions = if videos_only {
+            VIDEO_MEDIA_EXTENSIONS
+        } else {
+            ALLOWED_MEDIA_EXTENSIONS
+        };
+        app_handle
+            .dialog()
+            .file()
+            .set_title(title)
+            .add_filter(filter_name, extensions)
+            .blocking_pick_files()
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+
+    let Some(file_paths) = picked else {
+        return Ok(Vec::new());
+    };
+
+    let mut result = Vec::with_capacity(file_paths.len());
+    for file_path in file_paths {
+        let raw_path = file_path
+            .into_path()
+            .map_err(|error| format!("invalid media path: {error}"))?;
+        let canonical = canonicalize_media_file(&raw_path)?;
+        let path_str = canonical
+            .to_str()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| "media path is not valid unicode".to_string())?;
+        approved.approve(canonical)?;
+        result.push(path_str);
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+fn local_file_info(
+    app: tauri::AppHandle,
+    approved: tauri::State<ApprovedMediaPaths>,
+    path: String,
+) -> Result<LocalFileInfo, String> {
+    let cache_dir = app.path().app_cache_dir().ok();
+    let candidate = require_approved_media_path(&approved, &path, cache_dir.as_deref())?;
     let metadata = std::fs::metadata(&candidate).map_err(|error| error.to_string())?;
 
     Ok(LocalFileInfo {
@@ -216,9 +357,11 @@ fn media_token(server: tauri::State<MediaServer>) -> String {
 fn allow_media_path(
     app: tauri::AppHandle,
     server: tauri::State<MediaServer>,
+    approved: tauri::State<ApprovedMediaPaths>,
     path: String,
 ) -> Result<(), String> {
-    let candidate = canonicalize_media_file(Path::new(&path))?;
+    let cache_dir = app.path().app_cache_dir().ok();
+    let candidate = require_approved_media_path(&approved, &path, cache_dir.as_deref())?;
     server.allow(&candidate)?;
     allow_asset_file(&app, &candidate)
 }
@@ -276,6 +419,7 @@ fn render_proxy(source: &Path, temp_destination: &Path, destination: &Path) -> R
 async fn generate_proxy(
     app: tauri::AppHandle,
     limiter: tauri::State<'_, ProxyLimiter>,
+    approved: tauri::State<'_, ApprovedMediaPaths>,
     source: String,
     asset_id: String,
 ) -> Result<String, String> {
@@ -286,15 +430,15 @@ async fn generate_proxy(
         return Err("ffmpeg is not installed".into());
     }
 
-    let source_path = canonicalize_media_file(Path::new(&source))?;
     let cache = app
         .path()
         .app_cache_dir()
         .map_err(|error| error.to_string())?;
+    let source_path = require_approved_media_path(&approved, &source, Some(&cache))?;
     let proxy_dir = cache.join("proxies");
     std::fs::create_dir_all(&proxy_dir).map_err(|error| error.to_string())?;
     let destination = proxy_dir.join(format!("{asset_id}.mp4"));
-    let temp_destination = proxy_dir.join(format!("{asset_id}.{}.tmp.mp4", std::process::id()));
+    let temp_destination = proxy_dir.join(format!("{asset_id}.{}.tmp.mp4", unique_temp_tag()));
 
     let semaphore = Arc::clone(&limiter.0);
     let _permit = semaphore.acquire().await;
@@ -307,6 +451,9 @@ async fn generate_proxy(
     .await
     .map_err(|error| error.to_string())??;
 
+    if let Ok(canonical_proxy) = canonicalize_media_file(&destination) {
+        let _ = approved.approve(canonical_proxy);
+    }
     app.state::<MediaServer>().allow(&destination)?;
     allow_asset_file(&app, &destination)?;
     destination
@@ -398,7 +545,7 @@ async fn write_export_bytes(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("avi-export");
-    let temp_path = parent.join(format!(".{file_stem}.{}.tmp.{ext}", std::process::id()));
+    let temp_path = parent.join(format!(".{file_stem}.{}.tmp.{ext}", unique_temp_tag()));
 
     tauri::async_runtime::spawn_blocking(move || {
         std::fs::write(&temp_path, &bytes).map_err(|error| {
@@ -478,7 +625,9 @@ fn ffmpeg_pixel_filter_expr(filter: Option<&str>) -> String {
             ",lutrgb=r='clip(val*1.5,0,255)':g='clip(val*1.5,0,255)':b='clip(val*1.5,0,255)'"
                 .to_string()
         }
-        Some("warm") => ",colorchannelmixer=rr=1.08:gg=1.0:bb=0.9".to_string(),
+        Some("warm") => {
+            ",lutrgb=r='clip(val*1.08+5.1,0,255)':g='val':b='clip(val*0.9,0,255)'".to_string()
+        }
         _ => String::new(),
     }
 }
@@ -498,7 +647,7 @@ fn escape_ffmpeg_path(path: &Path) -> String {
     path.to_string_lossy()
         .replace('\\', "/")
         .replace(':', "\\:")
-        .replace('\'', "\\'")
+        .replace('\'', r"'\\\''")
 }
 
 fn build_export_ffmpeg_args(
@@ -586,7 +735,7 @@ fn build_export_ffmpeg_args(
                 video_step += 1;
                 let escaped_file = escape_ffmpeg_path(text_file);
                 filter_parts.push(format!(
-                    "[{current_video}]drawtext=textfile='{escaped_file}':fontcolor={font_color}@{opacity:.3}:fontsize={scaled_font}:x=(w-text_w)/2:y=(h-text_h)/2:shadowcolor=black@0.6:shadowx=2:shadowy=2:enable='between(t,{t_start:.6},{t_end:.6})'[{next_video}]"
+                    "[{current_video}]drawtext=textfile='{escaped_file}':expansion=none:fontcolor={font_color}@{opacity:.3}:fontsize={scaled_font}:x=(w-text_w)/2:y=(h-text_h)/2:shadowcolor=black@0.6:shadowx=2:shadowy=2:enable='between(t,{t_start:.6},{t_end:.6})'[{next_video}]"
                 ));
                 current_video = next_video;
             }
@@ -702,6 +851,7 @@ fn build_export_ffmpeg_args(
 async fn export_timeline(
     app: tauri::AppHandle,
     approved: tauri::State<'_, ApprovedExportPaths>,
+    approved_media: tauri::State<'_, ApprovedMediaPaths>,
     request: ExportTimelineRequest,
 ) -> Result<String, String> {
     if !has_ffmpeg() {
@@ -719,14 +869,11 @@ async fn export_timeline(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("avi-export");
-    let temp_output = parent.join(format!(".{stem}.{}.tmp.{output_ext}", std::process::id()));
+    let temp_output = parent.join(format!(".{stem}.{}.tmp.{output_ext}", unique_temp_tag()));
 
-    let cache_dir = app
-        .path()
-        .app_cache_dir()
-        .map_err(|error| error.to_string())?;
-    let export_tmp_dir = cache_dir.join("export-tmp");
-    std::fs::create_dir_all(&export_tmp_dir).map_err(|error| error.to_string())?;
+    let cache_dir = app.path().app_cache_dir().ok();
+    let export_text_dir = std::env::temp_dir().join("avi-export-text");
+    std::fs::create_dir_all(&export_text_dir).map_err(|error| error.to_string())?;
 
     let mut resolved_paths: Vec<Option<PathBuf>> = Vec::with_capacity(request.clips.len());
     let mut audio_flags: Vec<bool> = Vec::with_capacity(request.clips.len());
@@ -739,7 +886,7 @@ async fn export_timeline(
             audio_flags.push(false);
             if let Some(text) = clip.text.as_deref().filter(|t| !t.is_empty()) {
                 let text_path =
-                    export_tmp_dir.join(format!("text-{}-{idx}.txt", std::process::id()));
+                    export_text_dir.join(format!("text-{}-{idx}.txt", unique_temp_tag()));
                 std::fs::write(&text_path, text).map_err(|error| error.to_string())?;
                 temp_files.push(text_path.clone());
                 text_files.push(Some(text_path));
@@ -753,7 +900,8 @@ async fn export_timeline(
         let Some(source) = clip.source_path.as_deref() else {
             return Err(format!("clip '{}' has no local source path", clip.id));
         };
-        let canonical = canonicalize_media_file(Path::new(source))?;
+        let canonical =
+            require_approved_media_path(&approved_media, source, cache_dir.as_deref())?;
         let has_audio = if clip.media_type == "audio" {
             true
         } else if clip.media_type == "video" {
@@ -816,9 +964,56 @@ fn respond_html(mut stream: TcpStream, status: &str, html: &str) {
     let _ = stream.write_all(body);
 }
 
+fn query_has_param(query: &str, key: &str) -> bool {
+    query
+        .split('&')
+        .any(|pair| !pair.is_empty() && pair.split_once('=').map_or(pair, |(k, _)| k) == key)
+}
+
+fn oauth_url_has_error(url_or_target: &str) -> bool {
+    let (before_hash, hash) = url_or_target.split_once('#').unwrap_or((url_or_target, ""));
+    let (_, query) = before_hash.split_once('?').unwrap_or((before_hash, ""));
+    query_has_param(query, "error") || query_has_param(hash, "error")
+}
+
+fn is_valid_oauth_origin(origin: Option<&str>, port: u16) -> bool {
+    let Some(origin) = origin else {
+        return false;
+    };
+    origin == format!("http://127.0.0.1:{port}") || origin == format!("http://localhost:{port}")
+}
+
+fn is_valid_oauth_callback_url(full_url: &str, port: u16) -> bool {
+    full_url.starts_with(&format!("http://127.0.0.1:{port}/auth/callback"))
+        || full_url.starts_with(&format!("http://localhost:{port}/auth/callback"))
+}
+
+fn validate_oauth_complete_request(
+    origin: Option<&str>,
+    nonce: Option<&str>,
+    expected_nonce: &str,
+    body_url: &str,
+    port: u16,
+) -> Result<(), &'static str> {
+    if !is_valid_oauth_origin(origin, port) {
+        return Err("403 Forbidden");
+    }
+    let Some(provided_nonce) = nonce else {
+        return Err("403 Forbidden");
+    };
+    if !media_server::constant_time_eq(provided_nonce.as_bytes(), expected_nonce.as_bytes()) {
+        return Err("403 Forbidden");
+    }
+    if !is_valid_oauth_callback_url(body_url, port) {
+        return Err("400 Bad Request");
+    }
+    Ok(())
+}
+
 fn handle_oauth_connection(
     stream: TcpStream,
     port: u16,
+    csrf_nonce: &str,
     app: &tauri::AppHandle,
 ) -> Option<String> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -835,6 +1030,8 @@ fn handle_oauth_connection(
     let target = parts.next()?;
 
     let mut content_length = 0usize;
+    let mut origin_header: Option<String> = None;
+    let mut nonce_header: Option<String> = None;
     loop {
         let mut line = String::new();
         let read = reader.read_line(&mut line).ok()?;
@@ -842,8 +1039,13 @@ fn handle_oauth_connection(
             break;
         }
         if let Some((name, value)) = line.split_once(':') {
+            let trimmed = value.trim();
             if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse::<usize>().unwrap_or(0).min(16_384);
+                content_length = trimmed.parse::<usize>().unwrap_or(0).min(16_384);
+            } else if name.eq_ignore_ascii_case("origin") {
+                origin_header = Some(trimmed.to_string());
+            } else if name.eq_ignore_ascii_case("x-oauth-nonce") {
+                nonce_header = Some(trimmed.to_string());
             }
         }
     }
@@ -852,18 +1054,41 @@ fn handle_oauth_connection(
         let mut body_bytes = vec![0u8; content_length];
         reader.read_exact(&mut body_bytes).ok()?;
         let full_url = String::from_utf8_lossy(&body_bytes).trim().to_string();
-        if full_url.starts_with(&format!("http://127.0.0.1:{port}/auth/callback")) {
-            respond_html(stream, "200 OK", "<html><body>Signed in. You can close this tab.</body></html>");
-            let _ = app.emit("avi://oauth-callback", &full_url);
-            return Some(full_url);
+        if let Err(status) = validate_oauth_complete_request(
+            origin_header.as_deref(),
+            nonce_header.as_deref(),
+            csrf_nonce,
+            &full_url,
+            port,
+        ) {
+            respond_html(stream, status, "<html><body>Invalid callback.</body></html>");
+            return None;
         }
-        respond_html(stream, "400 Bad Request", "<html><body>Invalid callback.</body></html>");
-        return None;
+
+        let response_html = if oauth_url_has_error(&full_url) {
+            "<!doctype html><html><body style='font-family:system-ui;background:#111;color:#eee;padding:40px;text-align:center'><h2>Sign-in failed / cancelled</h2><p>You can close this tab and return to avi.</p></body></html>"
+        } else {
+            "<html><body>Signed in. You can close this tab.</body></html>"
+        };
+        respond_html(stream, "200 OK", response_html);
+        let _ = app.emit("avi://oauth-callback", &full_url);
+        return Some(full_url);
     }
 
     if method == "GET" && target.starts_with("/auth/callback") {
         let (_, query) = target.split_once('?').unwrap_or((target, ""));
-        if query.contains("code=") || query.contains("error=") {
+        if query_has_param(query, "error") {
+            let full_url = format!("http://127.0.0.1:{port}{target}");
+            respond_html(
+                stream,
+                "200 OK",
+                "<!doctype html><html><body style='font-family:system-ui;background:#111;color:#eee;padding:40px;text-align:center'><h2>Sign-in failed / cancelled</h2><p>You can close this tab and return to avi.</p></body></html>",
+            );
+            let _ = app.emit("avi://oauth-callback", &full_url);
+            return Some(full_url);
+        }
+
+        if query_has_param(query, "code") {
             let full_url = format!("http://127.0.0.1:{port}{target}");
             respond_html(
                 stream,
@@ -874,12 +1099,11 @@ fn handle_oauth_connection(
             return Some(full_url);
         }
 
-        // Implicit/hash fallback: capture window.location.href in browser and post back to loopback.
-        respond_html(
-            stream,
-            "200 OK",
-            "<!doctype html><html><body style='font-family:system-ui;background:#111;color:#eee;padding:40px;text-align:center'><p id='msg'>Completing sign-in…</p><script>fetch('/auth/complete',{method:'POST',body:window.location.href}).then(()=>{document.getElementById('msg').textContent='Sign-in complete. You can close this tab and return to avi.';}).catch(()=>{document.getElementById('msg').textContent='Sign-in failed to relay to avi.';});</script></body></html>",
+        // Implicit/hash fallback: capture window.location.href in browser and post back with per-flow CSRF nonce.
+        let html = format!(
+            "<!doctype html><html><body style='font-family:system-ui;background:#111;color:#eee;padding:40px;text-align:center'><p id='msg'>Completing sign-in…</p><script>const hasErr=new URLSearchParams(window.location.hash.replace(/^#/,'')).has('error');fetch('/auth/complete',{{method:'POST',headers:{{'X-OAuth-Nonce':'{csrf_nonce}'}},body:window.location.href}}).then((res)=>{{if(!res.ok)throw new Error('rejected');document.getElementById('msg').textContent=hasErr?'Sign-in failed / cancelled. You can close this tab and return to avi.':'Sign-in complete. You can close this tab and return to avi.';}}).catch(()=>{{document.getElementById('msg').textContent='Sign-in failed to relay to avi.';}});</script></body></html>"
         );
+        respond_html(stream, "200 OK", &html);
         return None;
     }
 
@@ -898,6 +1122,7 @@ fn start_oauth_loopback(app: tauri::AppHandle) -> Result<String, String> {
         .set_nonblocking(true)
         .map_err(|error| error.to_string())?;
 
+    let csrf_nonce = media_server::generate_session_token();
     let redirect_url = format!("http://127.0.0.1:{port}/auth/callback");
     std::thread::Builder::new()
         .name("avi-oauth-loopback".into())
@@ -906,7 +1131,7 @@ fn start_oauth_loopback(app: tauri::AppHandle) -> Result<String, String> {
             while Instant::now() < deadline {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        if handle_oauth_connection(stream, port, &app).is_some() {
+                        if handle_oauth_connection(stream, port, &csrf_nonce, &app).is_some() {
                             break;
                         }
                     }
@@ -922,18 +1147,33 @@ fn start_oauth_loopback(app: tauri::AppHandle) -> Result<String, String> {
     Ok(redirect_url)
 }
 
-#[tauri::command]
-fn open_external_url(url: String) -> Result<(), String> {
-    if !url.starts_with("https://") && !url.starts_with("http://") {
+fn validate_external_url(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return Err("external URL contains invalid control characters".into());
+    }
+    let parsed = tauri::Url::parse(raw).map_err(|_| "invalid external URL".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
         return Err("only http/https URLs can be opened externally".into());
     }
+    match parsed.host_str() {
+        Some(host) if !host.is_empty() => {}
+        _ => return Err("external URL must include a host".into()),
+    }
+    Ok(parsed.into())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let validated = validate_external_url(&url)?;
 
     #[cfg(all(unix, not(target_os = "macos")))]
-    let spawned = Command::new("xdg-open").arg(&url).spawn();
+    let spawned = Command::new("xdg-open").arg(&validated).spawn();
     #[cfg(target_os = "macos")]
-    let spawned = Command::new("open").arg(&url).spawn();
+    let spawned = Command::new("open").arg(&validated).spawn();
     #[cfg(target_os = "windows")]
-    let spawned = Command::new("cmd").args(["/C", "start", "", &url]).spawn();
+    let spawned = Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", &validated])
+        .spawn();
 
     spawned
         .map(|_| ())
@@ -949,12 +1189,30 @@ pub fn run() {
             MAX_CONCURRENT_PROXIES,
         ))))
         .manage(ApprovedExportPaths(Mutex::new(HashSet::new())))
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                if let Some(approved) = window.try_state::<ApprovedMediaPaths>() {
+                    for path in paths {
+                        if let Ok(canonical) = canonicalize_media_file(path) {
+                            let _ = approved.approve(canonical);
+                        }
+                    }
+                }
+            }
+        })
         .setup(|app| {
+            let media_store_path = app
+                .path()
+                .app_data_dir()
+                .ok()
+                .map(|dir| dir.join("approved_media_paths.json"));
+            app.manage(ApprovedMediaPaths::load(media_store_path));
             app.manage(MediaServer::start()?);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             media_tools,
+            pick_media_paths,
             local_file_info,
             media_base_url,
             media_token,
@@ -980,8 +1238,216 @@ mod tests {
         assert!(is_allowed_media_extension(Path::new("/tmp/clip.mp4")));
         assert!(is_allowed_media_extension(Path::new("/tmp/CLIP.MOV")));
         assert!(is_allowed_media_extension(Path::new("/tmp/song.wav")));
+        assert!(is_allowed_media_extension(Path::new("/tmp/voice.ogg")));
         assert!(!is_allowed_media_extension(Path::new("/etc/passwd")));
         assert!(!is_allowed_media_extension(Path::new("/tmp/script.sh")));
+    }
+
+    #[test]
+    fn validates_external_urls_and_rejects_control_chars_and_non_http_schemes() {
+        // Valid OAuth / HTTPS URLs with query & and characters that would be shell-active under cmd.exe
+        // must parse cleanly without invoking a shell.
+        let oauth = validate_external_url(
+            "https://github.com/login/oauth/authorize?client_id=abc&redirect_uri=http://127.0.0.1:4321/auth/callback",
+        )
+        .unwrap();
+        assert!(oauth.starts_with("https://github.com/login/oauth/authorize?"));
+        assert!(oauth.contains('&'));
+
+        let with_pipe = validate_external_url("https://example.com/a|b").unwrap();
+        assert!(with_pipe.starts_with("https://example.com/"));
+
+        let with_env = validate_external_url("https://example.com/?q=%PATH%").unwrap();
+        assert!(with_env.starts_with("https://example.com/"));
+
+        // Control chars / CRLF injection must be rejected.
+        assert!(validate_external_url("https://example.com/ok\r\ncalc.exe").is_err());
+        assert!(validate_external_url("https://example.com/ok\ncalc").is_err());
+        assert!(validate_external_url("https://example.com/ok\0null").is_err());
+
+        // Non-http(s) schemes and empty hosts must be rejected.
+        assert!(validate_external_url("file:///etc/passwd").is_err());
+        assert!(validate_external_url("file://C:/Windows/System32/calc.exe").is_err());
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("https://").is_err());
+        assert!(validate_external_url("http:///only-path").is_err());
+    }
+
+    #[test]
+    fn escapes_ffmpeg_paths_with_quotes_and_colons_and_disables_drawtext_expansion() {
+        let escaped = escape_ffmpeg_path(Path::new(r"C:\Users\O'Connor\tmp\a:b'c.txt"));
+        assert_eq!(escaped, r"C\:/Users/O'\\\''Connor/tmp/a\:b'\\\''c.txt");
+
+        let req = ExportTimelineRequest {
+            output_path: "/tmp/out.mp4".into(),
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            total_frames: 90,
+            clips: vec![
+                ExportClipInput {
+                    id: "v1".into(),
+                    track_type: "video".into(),
+                    track_muted: false,
+                    start_frame: 0,
+                    end_frame: 59,
+                    media_type: "video".into(),
+                    source_path: Some("/tmp/in.mp4".into()),
+                    media_start: Some(10),
+                    media_end: Some(69),
+                    opacity: Some(1.0),
+                    pixel_filter: Some("warm".into()),
+                    text: None,
+                    font_size: None,
+                    font_color: None,
+                },
+                ExportClipInput {
+                    id: "t1".into(),
+                    track_type: "overlay".into(),
+                    track_muted: false,
+                    start_frame: 0,
+                    end_frame: 29,
+                    media_type: "text".into(),
+                    source_path: None,
+                    media_start: None,
+                    media_end: None,
+                    opacity: Some(0.8),
+                    pixel_filter: None,
+                    text: Some("50% off %{pts}".into()),
+                    font_size: Some(48),
+                    font_color: Some("#ffffff".into()),
+                },
+            ],
+        };
+
+        let resolved = vec![Some(PathBuf::from("/tmp/in.mp4")), None];
+        let audio = vec![true, false];
+        let texts = vec![None, Some(PathBuf::from("/tmp/user's:dir/text-0.txt"))];
+        let args = build_export_ffmpeg_args(
+            &req,
+            &resolved,
+            &audio,
+            &texts,
+            Path::new("/tmp/.out.tmp.mp4"),
+            "mp4",
+        )
+        .unwrap();
+
+        let fc_idx = args.iter().position(|a| a == "-filter_complex").unwrap();
+        let fc = &args[fc_idx + 1];
+        assert!(fc.contains("val*1.08+5.1"), "{fc}");
+        assert!(fc.contains("drawtext=textfile="), "{fc}");
+        assert!(fc.contains(":expansion=none:"), "{fc}");
+        assert!(fc.contains(r"user'\\\''s\:dir/text-0.txt"), "{fc}");
+    }
+
+    #[test]
+    fn validates_oauth_complete_csrf_origin_nonce_and_error_detection() {
+        let port = 43210;
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let callback = "http://127.0.0.1:43210/auth/callback#access_token=a&refresh_token=b";
+
+        assert!(
+            validate_oauth_complete_request(
+                Some("http://127.0.0.1:43210"),
+                Some(nonce),
+                nonce,
+                callback,
+                port
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_oauth_complete_request(
+                Some("http://localhost:43210"),
+                Some(nonce),
+                nonce,
+                callback,
+                port
+            )
+            .is_ok()
+        );
+        // Missing or cross-origin Origin rejected.
+        assert_eq!(
+            validate_oauth_complete_request(None, Some(nonce), nonce, callback, port),
+            Err("403 Forbidden")
+        );
+        assert_eq!(
+            validate_oauth_complete_request(
+                Some("https://evil.example"),
+                Some(nonce),
+                nonce,
+                callback,
+                port
+            ),
+            Err("403 Forbidden")
+        );
+        // Missing or mismatched nonce rejected.
+        assert_eq!(
+            validate_oauth_complete_request(
+                Some("http://127.0.0.1:43210"),
+                None,
+                nonce,
+                callback,
+                port
+            ),
+            Err("403 Forbidden")
+        );
+        assert_eq!(
+            validate_oauth_complete_request(
+                Some("http://127.0.0.1:43210"),
+                Some("wrong-nonce"),
+                nonce,
+                callback,
+                port
+            ),
+            Err("403 Forbidden")
+        );
+        // Error detection in query or hash.
+        assert!(oauth_url_has_error(
+            "http://127.0.0.1:43210/auth/callback?error=access_denied"
+        ));
+        assert!(oauth_url_has_error(
+            "http://127.0.0.1:43210/auth/callback#error=access_denied&error_description=cancelled"
+        ));
+        assert!(!oauth_url_has_error(
+            "http://127.0.0.1:43210/auth/callback?code=abc123"
+        ));
+    }
+
+    #[test]
+    fn approved_media_paths_rejects_unapproved_and_persists_approved() {
+        let dir = std::env::temp_dir().join(format!("avi-approved-test-{}", unique_temp_tag()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let media = dir.join("clip.mp4");
+        let store_path = dir.join("approved_media_paths.json");
+        std::fs::write(&media, b"fake mp4").unwrap();
+
+        let approved = ApprovedMediaPaths::load(Some(store_path.clone()));
+        assert!(require_approved_media_path(&approved, media.to_str().unwrap(), None).is_err());
+
+        let canonical = canonicalize_media_file(&media).unwrap();
+        approved.approve(canonical.clone()).unwrap();
+        assert_eq!(
+            require_approved_media_path(&approved, media.to_str().unwrap(), None).unwrap(),
+            canonical
+        );
+
+        // Reloading from persistence file preserves approval.
+        let reloaded = ApprovedMediaPaths::load(Some(store_path));
+        assert_eq!(
+            require_approved_media_path(&reloaded, media.to_str().unwrap(), None).unwrap(),
+            canonical
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unique_temp_tags_do_not_collide() {
+        let first = unique_temp_tag();
+        let second = unique_temp_tag();
+        assert_ne!(first, second);
     }
 
     #[test]
@@ -1045,6 +1511,7 @@ mod tests {
         let fc = &args[fc_idx + 1];
         assert!(fc.contains("hue=s=0"), "{fc}");
         assert!(fc.contains("drawtext=textfile="), "{fc}");
+        assert!(fc.contains(":expansion=none:"), "{fc}");
         assert!(fc.contains("fontsize=72"), "{fc}");
         assert!(fc.contains("[aout]"), "{fc}");
         assert!(args.contains(&"+faststart".to_string()));

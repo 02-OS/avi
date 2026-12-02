@@ -12,7 +12,6 @@ interface Clip {
   endFrame: number
   label: string
   color: string
-  assetUrl?: string
   assetId?: string
   mediaType?: 'video' | 'audio' | 'image' | 'text'
   mediaStart?: number
@@ -66,7 +65,6 @@ const ClipSchema = z
     endFrame: NonNegativeInt,
     label: z.string(),
     color: z.string(),
-    assetUrl: z.string().optional(),
     assetId: z.string().optional(),
     mediaType: z.enum(['video', 'audio', 'image', 'text']).optional(),
     mediaStart: NonNegativeInt.optional(),
@@ -157,11 +155,26 @@ function isValidComposition(data: unknown): data is { tracks: Track[] } {
   )
 }
 
+function stripSensitiveClipUrls(composition: Composition): Composition {
+  return {
+    ...composition,
+    tracks: composition.tracks.map((track) => ({
+      ...track,
+      clips: track.clips.map((clip) => {
+        const clean = { ...clip } as Clip & { assetUrl?: unknown; previewUrl?: unknown }
+        delete clean.assetUrl
+        delete clean.previewUrl
+        return clean
+      }),
+    })),
+  }
+}
+
 function restoreOriginalClipMedia(proposed: Composition, original: Composition): Composition {
   const originalById = new Map<string, Clip>()
   const allowedAssetsById = new Map<
     string,
-    { assetUrl?: string; mediaDurationFrames?: number; mediaType?: Clip['mediaType'] }
+    { mediaDurationFrames?: number; mediaType?: Clip['mediaType'] }
   >()
 
   for (const track of original.tracks) {
@@ -169,7 +182,6 @@ function restoreOriginalClipMedia(proposed: Composition, original: Composition):
       originalById.set(clip.id, clip)
       if (clip.assetId) {
         allowedAssetsById.set(clip.assetId, {
-          assetUrl: clip.assetUrl,
           mediaDurationFrames: clip.mediaDurationFrames,
           mediaType: clip.mediaType,
         })
@@ -177,7 +189,7 @@ function restoreOriginalClipMedia(proposed: Composition, original: Composition):
     }
   }
 
-  return {
+  return stripSensitiveClipUrls({
     ...proposed,
     tracks: proposed.tracks.map((track) => ({
       ...track,
@@ -186,7 +198,6 @@ function restoreOriginalClipMedia(proposed: Composition, original: Composition):
         if (originalClip) {
           return {
             ...clip,
-            assetUrl: originalClip.assetUrl,
             assetId: originalClip.assetId,
             mediaDurationFrames: originalClip.mediaDurationFrames,
             mediaType: originalClip.mediaType ?? clip.mediaType,
@@ -197,16 +208,17 @@ function restoreOriginalClipMedia(proposed: Composition, original: Composition):
           const allowedAsset = allowedAssetsById.get(clip.assetId)!
           return {
             ...clip,
-            assetUrl: allowedAsset.assetUrl,
-            mediaDurationFrames: clip.mediaDurationFrames ?? allowedAsset.mediaDurationFrames,
+            mediaDurationFrames: allowedAsset.mediaDurationFrames,
+            mediaType: allowedAsset.mediaType ?? clip.mediaType,
           }
         }
 
-        const { assetUrl: _dropUrl, assetId: _dropId, ...rest } = clip
-        return rest
+        const sanitized = { ...clip }
+        delete sanitized.assetId
+        return sanitized
       }),
     })),
-  }
+  })
 }
 
 // ── Gemini API Integration ────────────────────────────────────────────────────
@@ -544,8 +556,7 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
       '## Clip Fields',
       '- id, trackId, startFrame, endFrame: position on timeline',
       '- label: display name, color: hex color',
-      '- assetUrl: URL to the media file (do NOT change this)',
-      '- assetId: database reference (do NOT change this)',
+      '- assetId: database reference (do NOT change this; playback URLs are resolved locally by the client)',
       '- mediaType: "video" | "audio" | "image" | "text"',
       '- mediaStart, mediaEnd: trim points within the source media (in frames)',
       '- mediaDurationFrames: total frames in source media',
@@ -568,7 +579,7 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
       '{ "tracks": [...], "totalFrames": number, "fps": number }',
       '',
       '--- COMPOSITION INPUT ---',
-      JSON.stringify(body.compositionContext, null, 2),
+      JSON.stringify(stripSensitiveClipUrls(body.compositionContext), null, 2),
     ].join('\n')
 
     let explanation = `Applied your prompt: "${body.prompt}"`

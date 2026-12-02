@@ -439,8 +439,8 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
         assetId: asset.assetId,
         mediaType: asset.mediaType,
         mediaStart: 0,
-        mediaEnd: asset.durationFrames - 1,
-        mediaDurationFrames: asset.durationFrames,
+        mediaEnd: Math.max(0, asset.durationFrames - 1),
+        mediaDurationFrames: asset.mediaType === 'image' ? undefined : asset.durationFrames,
         opacity: 1,
         previewUrl: asset.previewUrl,
         isMissingAsset: false,
@@ -475,8 +475,8 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
         assetId: asset.assetId,
         mediaType: asset.mediaType,
         mediaStart: 0,
-        mediaEnd: asset.durationFrames - 1,
-        mediaDurationFrames: asset.durationFrames,
+        mediaEnd: Math.max(0, asset.durationFrames - 1),
+        mediaDurationFrames: asset.mediaType === 'image' ? undefined : asset.durationFrames,
         opacity: 1,
         previewUrl: asset.previewUrl,
         isMissingAsset: false,
@@ -531,7 +531,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
               endFrame: clip.startFrame + nextDurationFrames - 1,
               mediaStart: 0,
               mediaEnd: Math.max(0, nextDurationFrames - 1),
-              mediaDurationFrames: safeAssetDurationFrames,
+              mediaDurationFrames: asset.mediaType === 'image' ? undefined : safeAssetDurationFrames,
               isMissingAsset: false,
               status: 'ready' as const,
             }
@@ -555,22 +555,48 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     }
 
     // FIX: 1 - refuse split operations that would create invalid preview trim ranges.
-    const mediaMid = clip.mediaStart != null
-      ? clip.mediaStart + (splitFrame - clip.startFrame)
-      : undefined
+    const buildSplitPair = (sourceClip: Clip, rightClipId: string): [Clip, Clip] => {
+      if (sourceClip.mediaType === 'image') {
+        const leftDuration = Math.max(1, splitFrame - sourceClip.startFrame)
+        const rightDuration = Math.max(1, sourceClip.endFrame - splitFrame + 1)
+        return [
+          {
+            ...sourceClip,
+            endFrame: splitFrame - 1,
+            mediaStart: 0,
+            mediaEnd: leftDuration - 1,
+            mediaDurationFrames: undefined,
+          },
+          {
+            ...sourceClip,
+            id: rightClipId,
+            startFrame: splitFrame,
+            mediaStart: 0,
+            mediaEnd: rightDuration - 1,
+            mediaDurationFrames: undefined,
+          },
+        ]
+      }
 
-    const leftCandidate: Clip = {
-      ...clip,
-      endFrame: splitFrame - 1,
-      mediaEnd: mediaMid != null ? mediaMid - 1 : clip.mediaEnd,
+      const mediaMid = sourceClip.mediaStart != null
+        ? sourceClip.mediaStart + (splitFrame - sourceClip.startFrame)
+        : undefined
+      return [
+        {
+          ...sourceClip,
+          endFrame: splitFrame - 1,
+          mediaEnd: mediaMid != null ? mediaMid - 1 : sourceClip.mediaEnd,
+        },
+        {
+          ...sourceClip,
+          id: rightClipId,
+          startFrame: splitFrame,
+          mediaStart: mediaMid ?? sourceClip.mediaStart,
+        },
+      ]
     }
 
-    const rightCandidate: Clip = {
-      ...clip,
-      id: createId('clip'),
-      startFrame: splitFrame,
-      mediaStart: mediaMid ?? clip.mediaStart,
-    }
+    const [leftCandidate, rightCandidate] = buildSplitPair(clip, createId('clip'))
 
     if (!validateClip(leftCandidate) || !validateClip(rightCandidate)) {
       return false
@@ -585,22 +611,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
         if (clipIndex === -1) return item
 
         const originalClip = item.clips[clipIndex]
-        const splitMediaMid = originalClip.mediaStart != null
-          ? originalClip.mediaStart + (splitFrame - originalClip.startFrame)
-          : undefined
-
-        const leftClip: Clip = {
-          ...originalClip,
-          endFrame: splitFrame - 1,
-          mediaEnd: splitMediaMid != null ? splitMediaMid - 1 : originalClip.mediaEnd,
-        }
-
-        const rightClip: Clip = {
-          ...originalClip,
-          id: createId('clip'),
-          startFrame: splitFrame,
-          mediaStart: splitMediaMid ?? originalClip.mediaStart,
-        }
+        const [leftClip, rightClip] = buildSplitPair(originalClip, createId('clip'))
         nextSelectedClipId = rightClip.id
 
         const clips = [...item.clips]

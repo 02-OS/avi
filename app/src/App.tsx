@@ -18,7 +18,7 @@ import { useTimelineShortcuts } from './hooks/useTimelineShortcuts'
 import { useDesktopFileDrop } from './hooks/useDesktopFileDrop'
 import { useModalFocusTrap } from './hooks/useModalFocusTrap'
 import { useAuth } from './lib/authContext'
-import { useAssetStore } from './lib/assetService'
+import { migrateProjectAssets, useAssetStore } from './lib/assetService'
 import {
   exportTimelineNative,
   extractLocalPathFromDesktopMediaUrl,
@@ -28,7 +28,7 @@ import {
   saveExportFile,
   type NativeExportClipInput,
 } from './lib/desktop'
-import { writeLocalProject } from './lib/localProject'
+import { LOCAL_PROJECT_ID, writeLocalProject } from './lib/localProject'
 import { useEditorStore }      from './store/useEditorStore'
 import { toast } from './lib/toastStore'
 import { EXPORT_PRESETS, exportEditedVideo, type ExportPresetName } from './lib/videoExportService'
@@ -235,6 +235,11 @@ const App: React.FC = () => {
         const confirmed = window.confirm('Cloud save failed. Sign out and keep the local copy?')
         if (!confirmed) return
       }
+    }
+    if (projectId && projectId !== LOCAL_PROJECT_ID) {
+      await migrateProjectAssets(projectId, LOCAL_PROJECT_ID).catch((error) => {
+        console.warn('Failed to migrate local assets before sign out:', error)
+      })
     }
     await signOut()
     setShowAuth(false)

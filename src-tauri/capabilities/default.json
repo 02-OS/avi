@@ -3,12 +3,6 @@
   "identifier": "default",
   "description": "Permissions for the avi editor window.",
   "windows": ["main"],
-  "remote": {
-    "urls": [
-      "http://127.0.0.1:1420/*",
-      "http://localhost:1420/*"
-    ]
-  },
   "permissions": [
     "core:default",
     "dialog:default",

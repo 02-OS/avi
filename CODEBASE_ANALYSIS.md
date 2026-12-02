@@ -11,7 +11,7 @@
    - `getSafeMediaTrimProps` emits `trimAfter = Math.floor(mediaEnd) + 1` (exclusive source frame coordinate, strictly `> trimBefore`) when tail-trimmed, instead of the count of removed tail frames.
    - `normalizeTimeline` preserves intentional intro gaps rather than shifting clips left to frame `0`.
 
-2. **Database & API auth (`supabase_schema.sql`, `projectService.ts`, `requireAuth.ts`, `api/src/index.ts`, `api/src/routes/projects.ts`)**:
+2. **Database & API auth (`app/supabase_schema.sql`, `projectService.ts`, `requireAuth.ts`, `api/src/index.ts`, `api/src/routes/projects.ts`)**:
    - `public.projects.user_id` and `public.assets.user_id` specify `DEFAULT auth.uid()`, and `createProject()` sends `user_id` explicitly from the active session.
    - `UPDATE` RLS policies include `WITH CHECK`, `handle_new_user()` sets `SET search_path = ''`, and Storage example policies scope reads/writes to `(storage.foldername(name))[1] = auth.uid()::text`.
    - `requireAuth` supports `HS256` (`SUPABASE_JWT_SECRET`) as well as `ES256`/`RS256` JWKS, and `/api/projects` is protected by `requireAuth` and implemented via user-scoped Supabase RLS.

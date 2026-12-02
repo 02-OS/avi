@@ -6,6 +6,7 @@ import topLevelAwait      from 'vite-plugin-top-level-await'
 const devPort = Number(process.env.AVI_DEV_PORT || 3000)
 
 export default defineConfig({
+  envDir: '..',
   plugins: [
     react(),
     wasm(),           // enables .wasm imports (wasm-pack --target web output)

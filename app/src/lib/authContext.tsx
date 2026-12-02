@@ -82,19 +82,37 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     void import('@tauri-apps/api/event').then(async ({ listen }) => {
       const stop = await listen<string>('avi://oauth-callback', async (event) => {
+        const dispatchOAuthError = (detail: string) => {
+          window.dispatchEvent(new CustomEvent<string>('avi:oauth-error', { detail }))
+        }
+
         try {
           const parsed = new URL(event.payload)
+          const hash = parsed.hash.startsWith('#') ? parsed.hash.slice(1) : parsed.hash
+          const hashParams = new URLSearchParams(hash)
+
+          const oauthError = parsed.searchParams.get('error') ?? hashParams.get('error')
+          const oauthErrorDescription =
+            parsed.searchParams.get('error_description') ?? hashParams.get('error_description')
+          if (oauthError) {
+            const detail = oauthErrorDescription || oauthError || 'GitHub sign-in was cancelled'
+            console.error('Desktop OAuth callback returned error:', detail)
+            dispatchOAuthError(detail)
+            return
+          }
+
           const code = parsed.searchParams.get('code')
           if (code) {
             const { error } = await client.auth.exchangeCodeForSession(code)
             if (error) {
               console.error('OAuth code exchange failed:', error)
+              dispatchOAuthError(error.message || 'GitHub sign-in failed')
+              return
             }
+            window.dispatchEvent(new Event('avi:oauth-complete'))
             return
           }
 
-          const hash = parsed.hash.startsWith('#') ? parsed.hash.slice(1) : parsed.hash
-          const hashParams = new URLSearchParams(hash)
           const accessToken = hashParams.get('access_token')
           const refreshToken = hashParams.get('refresh_token')
           if (accessToken && refreshToken) {
@@ -104,10 +122,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             })
             if (error) {
               console.error('OAuth session hydration failed:', error)
+              dispatchOAuthError(error.message || 'GitHub sign-in failed')
+              return
             }
+            window.dispatchEvent(new Event('avi:oauth-complete'))
+            return
           }
+
+          dispatchOAuthError('GitHub sign-in did not return credentials')
         } catch (err) {
           console.error('Failed to process desktop OAuth callback:', err)
+          dispatchOAuthError(err instanceof Error ? err.message : 'Failed to complete GitHub sign-in')
         }
       })
 

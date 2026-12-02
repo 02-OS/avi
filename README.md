@@ -47,7 +47,7 @@ Install the WebView2 runtime and Visual Studio Build Tools with the C++ workload
 
 `ffmpeg` on `PATH` creates 720p playback proxies. Editing and export work without it, and preview then uses the original file.
 
-Copy `.env.example` only if you want Supabase sync or the Gemini proxy. Without those variables the desktop app still opens, edits, and exports offline.
+Copy `.env.example` to `.env` at the repo root only if you want Supabase sync or the Gemini proxy (both `app/` and `api/` read the repo-root `.env`). Without those variables the desktop app still opens, edits, and exports offline. If you point `VITE_API_BASE_URL` at a custom non-localhost HTTPS API origin for packaged desktop builds, add that origin to `connect-src` in `src-tauri/tauri.conf.json`.
 
 ## Web preview
 

@@ -1,4 +1,5 @@
 // Required environment variables are documented in the repo root .env.example.
+import path from 'path'
 import express, { type NextFunction, type Request, type Response } from 'express'
 import cors from 'cors'
 import dotenv from 'dotenv'
@@ -8,6 +9,7 @@ import projectsRouter from './routes/projects'
 import { buildRequireAuth } from './middleware/requireAuth'
 
 dotenv.config()
+dotenv.config({ path: path.resolve(__dirname, '../../.env') })
 
 const app = express()
 const PORT = process.env.PORT || 4000

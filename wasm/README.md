@@ -38,7 +38,7 @@ From the **repo root**:
 
 This runs:
 ```
-wasm-pack build --target web --release --out-dir app/src/wasm-pkg --out-name avi_wasm
+wasm-pack build --target web --release --out-dir ../app/src/wasm-pkg --out-name avi_wasm wasm
 ```
 
 Output lands in `app/src/wasm-pkg/` (gitignored — always regenerate from source):
